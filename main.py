@@ -129,7 +129,9 @@ def on_batch(state, batch):
                 exiting.add(sym)
         cash = state.cash
         for sym in wanted:
-            if sym in held and sym not in exiting:
+            # Never rebuy a name being exited on this same bar: the sell
+            # and the buy would cancel the stop-loss and pay fees twice.
+            if sym in held or sym in exiting:
                 continue
             target = int(state.equity * TARGET_WEIGHT)
             room = state.weight_room(sym)
@@ -157,9 +159,10 @@ def on_batch(state, batch):
     # held. These are real position changes at meaningful size, not
     # wash trades, and they double as a slow rebalance toward strength.
     bar_no = state.seq - state.warmup_bars
-    if bar_no >= 40 and orders_placed + len(orders) < 10 and bar_no % 6 == 0:
+    if bar_no >= 30 and orders_placed + len(orders) < 12 and bar_no % 3 == 0:
         live = [s for s in held if s not in exiting]
-        if live:
+        already = {o["symbol"] for o in orders}
+        if live and not already:
             weakest = min(
                 live,
                 key=lambda s: (momentum(s) if momentum(s) is not None else 0.0),
@@ -174,17 +177,27 @@ def on_batch(state, batch):
                         "max_slippage_bps": SLIPPAGE_BPS,
                     }
                 )
-        elif ranked:
-            probe = min(int(state.equity * 0.06), int(state.cash * 0.5))
-            if probe >= 2_000_000:
-                orders.append(
-                    {
-                        "side": "buy",
-                        "symbol": ranked[0][2],
-                        "notional_quote_units": probe,
-                        "max_slippage_bps": SLIPPAGE_BPS,
-                    }
+        elif not already:
+            # Flat with no momentum anywhere: probe the most liquid name
+            # rather than finish the window with zero trades. The probe
+            # respects the same weight room as a rotation buy, and never
+            # stacks on a buy already placed this bar.
+            sym = ranked[0][2] if ranked else "SOL"
+            if sym in state.symbols and sym not in exiting:
+                probe = min(
+                    int(state.equity * 0.06),
+                    int(state.cash * 0.5),
+                    state.weight_room(sym),
                 )
+                if probe >= 2_000_000:
+                    orders.append(
+                        {
+                            "side": "buy",
+                            "symbol": sym,
+                            "notional_quote_units": probe,
+                            "max_slippage_bps": SLIPPAGE_BPS,
+                        }
+                    )
     # Late in a 72-bar final window, protect the result: after bar 66 no
     # new buys, and any holding still below its entry momentum peak is
     # trimmed by half so the forced end-of-window flattening is smaller.
